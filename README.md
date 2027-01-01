@@ -1,5 +1,7 @@
 # supply-chain-attestor
 
+[![CI](https://github.com/mueezahmed455/supply-chain-attestor/actions/workflows/ci.yml/badge.svg)](https://github.com/mueezahmed455/supply-chain-attestor/actions/workflows/ci.yml)
+
 Zero-dependency Node 24 TypeScript implementation of:
 
 - **SPDX-2.3 JSON SBOM generation** ([`src/sbom.ts`](src/sbom.ts)) with deterministic `SPDXID`s, sorted dependencies, SHA-256 checksums, license metadata, and strict manifest/dependency validation.

@@ -35,6 +35,65 @@ function extractLicenseTokens(expr: string): string[] {
     .filter((t) => t.length > 0 && !LICENSE_OPERATORS.has(t));
 }
 
+function findUnavoidableDeniedLicenses(expr: string, denied: Set<string>): string[] {
+  const tokens = expr.match(/\(|\)|[^\s()]+/g)?.map((t) => t.toUpperCase()) ?? [];
+  if (tokens.length === 0) return [];
+  let pos = 0;
+
+  const parseOr = (): string[] | null => {
+    const first = parseAnd();
+    if (first === null) return null;
+    const branches = [first];
+    while (tokens[pos] === "OR") {
+      pos += 1;
+      const next = parseAnd();
+      if (next === null) return null;
+      branches.push(next);
+    }
+    return branches.some((b) => b.length === 0) ? [] : [...new Set(branches.flat())];
+  };
+
+  const parseAnd = (): string[] | null => {
+    const first = parseAtom();
+    if (first === null) return null;
+    const acc = new Set(first);
+    while (tokens[pos] === "AND") {
+      pos += 1;
+      const next = parseAtom();
+      if (next === null) return null;
+      for (const item of next) acc.add(item);
+    }
+    return [...acc];
+  };
+
+  const parseAtom = (): string[] | null => {
+    const tok = tokens[pos];
+    if (!tok || tok === ")" || LICENSE_OPERATORS.has(tok)) return null;
+    if (tok === "(") {
+      pos += 1;
+      const inner = parseOr();
+      if (inner === null || tokens[pos] !== ")") return null;
+      pos += 1;
+      return inner;
+    }
+    pos += 1;
+    if (tokens[pos] === "WITH") {
+      const exc = tokens[pos + 1];
+      if (!exc || exc === "(" || exc === ")" || LICENSE_OPERATORS.has(exc)) return null;
+      pos += 2;
+      const compound = `${tok} WITH ${exc}`;
+      if (denied.has(compound)) return [compound];
+      return denied.has(tok) ? [tok] : [];
+    }
+    return denied.has(tok) ? [tok] : [];
+  };
+
+  const parsed = parseOr();
+  if (parsed !== null && pos === tokens.length) return parsed;
+  // Fail closed on malformed SPDX expressions by checking every raw token.
+  return [...new Set(extractLicenseTokens(expr).filter((t) => denied.has(t)))];
+}
+
 export function verifyDeployment(
   input: DeploymentInput,
   policy: DeploymentPolicy,
@@ -104,8 +163,8 @@ export function verifyDeployment(
       );
       const flagged = new Set<string>();
       for (const expr of fields) {
-        for (const token of extractLicenseTokens(expr)) {
-          if (denied.has(token)) flagged.add(token);
+        for (const token of findUnavoidableDeniedLicenses(expr, denied)) {
+          flagged.add(token);
         }
       }
       if (flagged.size > 0) {

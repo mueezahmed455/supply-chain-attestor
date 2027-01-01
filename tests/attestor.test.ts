@@ -104,28 +104,67 @@ describe("supply-chain-attestor", () => {
     assert.match(res.reasons.join("; "), /signature verification failed/i);
   });
 
-  it("blocks missing SBOM and denied licenses (including compound expressions)", () => {
+  it("blocks missing SBOM and denied licenses (including compound SPDX expressions)", () => {
     const { envelope, policy } = makeFixture();
     const missingSbom = verifyDeployment({ artifactBytes: ARTIFACT, envelope, sbom: null }, policy);
     assert.equal(missingSbom.allowed, false);
     assert.match(missingSbom.reasons.join("; "), /missing or invalid/i);
 
-    const badSbom = generateSbom(
-      { name: "service", version: "1.0.0", sha256: DIGEST, license: "MIT" },
-      [{ name: "risky-dep", version: "1.0.0", sha256: sha256Hex("risky"), license: "MIT OR GPL-3.0-only" }],
-      { created: new Date(NOW).toISOString() },
+    const makeDepSbom = (license: string) =>
+      generateSbom(
+        { name: "service", version: "1.0.0", sha256: DIGEST, license: "MIT" },
+        [{ name: "risky-dep", version: "1.0.0", sha256: sha256Hex("risky"), license }],
+        { created: new Date(NOW).toISOString() },
+      );
+
+    // Conjunctive AND requires every branch -> blocked
+    const andDenied = verifyDeployment(
+      { artifactBytes: ARTIFACT, envelope, sbom: makeDepSbom("MIT AND GPL-3.0-only") },
+      policy,
     );
-    const denied = verifyDeployment({ artifactBytes: ARTIFACT, envelope, sbom: badSbom }, policy);
-    assert.equal(denied.allowed, false);
-    assert.match(denied.reasons.join("; "), /denied license.*risky-dep.*GPL-3\.0-ONLY/i);
+    assert.equal(andDenied.allowed, false);
+    assert.match(andDenied.reasons.join("; "), /denied license.*risky-dep.*GPL-3\.0-ONLY/i);
+
+    // Disjunctive OR with a clean alternative -> allowed
+    const dualAllowed = verifyDeployment(
+      { artifactBytes: ARTIFACT, envelope, sbom: makeDepSbom("MIT OR GPL-3.0-only") },
+      policy,
+    );
+    assert.equal(dualAllowed.allowed, true);
+
+    // Disjunctive OR where every branch is denied -> blocked
+    const allOrDenied = verifyDeployment(
+      { artifactBytes: ARTIFACT, envelope, sbom: makeDepSbom("GPL-2.0-only OR GPL-3.0-only") },
+      policy,
+    );
+    assert.equal(allOrDenied.allowed, false);
+    assert.match(allOrDenied.reasons.join("; "), /GPL-2\.0-ONLY.*GPL-3\.0-ONLY/i);
+
+    // Grouped expressions obey precedence (AND binds tighter than OR)
+    const groupedDenied = verifyDeployment(
+      { artifactBytes: ARTIFACT, envelope, sbom: makeDepSbom("(MIT OR Apache-2.0) AND GPL-3.0-only") },
+      policy,
+    );
+    assert.equal(groupedDenied.allowed, false);
+
+    const groupedAllowed = verifyDeployment(
+      { artifactBytes: ARTIFACT, envelope, sbom: makeDepSbom("(MIT AND GPL-3.0-only) OR Apache-2.0") },
+      policy,
+    );
+    assert.equal(groupedAllowed.allowed, true);
+
+    // Malformed expression fails closed
+    const malformedDenied = verifyDeployment(
+      { artifactBytes: ARTIFACT, envelope, sbom: makeDepSbom("(MIT OR GPL-3.0-only") },
+      policy,
+    );
+    assert.equal(malformedDenied.allowed, false);
 
     // LGPL-2.1-only must not falsely match denied GPL-2.0-only
-    const lgplSbom = generateSbom(
-      { name: "service", version: "1.0.0", sha256: DIGEST, license: "MIT" },
-      [{ name: "ok-dep", version: "1.0.0", sha256: sha256Hex("ok"), license: "LGPL-2.1-only" }],
-      { created: new Date(NOW).toISOString() },
+    const allowed = verifyDeployment(
+      { artifactBytes: ARTIFACT, envelope, sbom: makeDepSbom("LGPL-2.1-only") },
+      policy,
     );
-    const allowed = verifyDeployment({ artifactBytes: ARTIFACT, envelope, sbom: lgplSbom }, policy);
     assert.equal(allowed.allowed, true);
   });
 
