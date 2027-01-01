@@ -1,0 +1,115 @@
+import { sha256Hex, verifyEnvelope } from "./attestation.ts";
+import type { DsseEnvelope } from "./attestation.ts";
+import type { SpdxDocument } from "./sbom.ts";
+
+export interface DeploymentPolicy {
+  trustedPublicKeys: string[];
+  allowedBuilders: string[];
+  deniedLicenses: string[];
+  maxAgeMs: number;
+  now?: number;
+}
+
+export interface DeploymentInput {
+  artifactBytes: Buffer | Uint8Array;
+  artifactName?: string;
+  envelope: DsseEnvelope | null | undefined;
+  sbom: SpdxDocument | null | undefined;
+}
+
+export interface GateResult {
+  allowed: boolean;
+  reasons: string[];
+  digest: string;
+  builderId?: string;
+  keyid?: string;
+}
+
+const LICENSE_OPERATORS = new Set(["AND", "OR", "WITH"]);
+
+function extractLicenseTokens(expr: string): string[] {
+  return expr
+    .split(/[\s()]+/)
+    .map((t) => t.trim().toUpperCase())
+    .filter((t) => t.length > 0 && !LICENSE_OPERATORS.has(t));
+}
+
+export function verifyDeployment(
+  input: DeploymentInput,
+  policy: DeploymentPolicy,
+): GateResult {
+  if (!Number.isFinite(policy.maxAgeMs) || policy.maxAgeMs <= 0) {
+    throw new Error(`Invalid policy maxAgeMs: ${policy.maxAgeMs}`);
+  }
+
+  const now = policy.now ?? Date.now();
+  const digest = sha256Hex(input.artifactBytes);
+  const reasons: string[] = [];
+  let builderId: string | undefined;
+  let keyid: string | undefined;
+
+  const envCheck = verifyEnvelope(input.envelope, policy.trustedPublicKeys);
+  if (!envCheck.valid) {
+    reasons.push(envCheck.reason);
+  } else {
+    keyid = envCheck.keyid;
+    const { statement } = envCheck;
+
+    const subjects = Array.isArray(statement.subject) ? statement.subject : [];
+    const matchedSubject = subjects.some(
+      (s) =>
+        s?.digest?.sha256?.toLowerCase() === digest &&
+        (input.artifactName === undefined || s.name === input.artifactName),
+    );
+    if (!matchedSubject) {
+      reasons.push(`artifact digest mismatch (actual sha256:${digest.slice(0, 12)}...)`);
+    }
+
+    builderId = statement.predicate?.builder?.id;
+    if (!builderId || !policy.allowedBuilders.includes(builderId)) {
+      reasons.push(`disallowed builder.id: ${builderId ?? "<missing>"}`);
+    }
+
+    const finishedOn = statement.predicate?.finishedOn;
+    const finishedAt = typeof finishedOn === "string" ? Date.parse(finishedOn) : NaN;
+    if (!Number.isFinite(finishedAt)) {
+      reasons.push(`invalid attestation finishedOn timestamp: ${String(finishedOn)}`);
+    } else if (now - finishedAt > policy.maxAgeMs) {
+      reasons.push(`stale attestation (finishedOn=${finishedOn}, maxAgeMs=${policy.maxAgeMs})`);
+    }
+  }
+
+  const sbom = input.sbom;
+  if (
+    !sbom ||
+    sbom.spdxVersion !== "SPDX-2.3" ||
+    !Array.isArray(sbom.packages) ||
+    sbom.packages.length === 0
+  ) {
+    reasons.push("missing or invalid SPDX-2.3 SBOM");
+  } else {
+    const denied = new Set(policy.deniedLicenses.map((l) => l.trim().toUpperCase()));
+    for (const pkg of sbom.packages) {
+      const fields = [pkg.licenseConcluded, pkg.licenseDeclared].filter(
+        (v): v is string => typeof v === "string" && v.trim().length > 0,
+      );
+      const flagged = new Set<string>();
+      for (const expr of fields) {
+        for (const token of extractLicenseTokens(expr)) {
+          if (denied.has(token)) flagged.add(token);
+        }
+      }
+      if (flagged.size > 0) {
+        reasons.push(`denied license in SBOM: ${pkg.name} (${[...flagged].join(", ")})`);
+      }
+    }
+  }
+
+  return {
+    allowed: reasons.length === 0,
+    reasons,
+    digest,
+    ...(builderId !== undefined ? { builderId } : {}),
+    ...(keyid !== undefined ? { keyid } : {}),
+  };
+}
