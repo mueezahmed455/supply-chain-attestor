@@ -164,6 +164,47 @@ describe("supply-chain-attestor", () => {
     assert.equal(boundaryRes.allowed, true);
   });
 
+  it("blocks future-dated attestation beyond maxFutureSkewMs", () => {
+    const { trusted, sbom, policy } = makeFixture();
+    const defaultSkewMs = 5 * 60_000;
+
+    const withinSkewStmt = createProvenanceStatement({
+      subjects: [{ name: "service", digest: { sha256: DIGEST } }],
+      builderId: BUILDER,
+      finishedOn: new Date(NOW + defaultSkewMs).toISOString(),
+    });
+    const withinSkewEnv = signStatement(withinSkewStmt, trusted.privateKeyPem, trusted.publicKeyPem);
+    assert.equal(verifyDeployment({ artifactBytes: ARTIFACT, envelope: withinSkewEnv, sbom }, policy).allowed, true);
+
+    const beyondSkewStmt = createProvenanceStatement({
+      subjects: [{ name: "service", digest: { sha256: DIGEST } }],
+      builderId: BUILDER,
+      finishedOn: new Date(NOW + defaultSkewMs + 1).toISOString(),
+    });
+    const beyondSkewEnv = signStatement(beyondSkewStmt, trusted.privateKeyPem, trusted.publicKeyPem);
+    const beyondSkewRes = verifyDeployment({ artifactBytes: ARTIFACT, envelope: beyondSkewEnv, sbom }, policy);
+    assert.equal(beyondSkewRes.allowed, false);
+    assert.match(beyondSkewRes.reasons.join("; "), /future-dated attestation/i);
+
+    const strictStmt = createProvenanceStatement({
+      subjects: [{ name: "service", digest: { sha256: DIGEST } }],
+      builderId: BUILDER,
+      finishedOn: new Date(NOW + 1).toISOString(),
+    });
+    const strictEnv = signStatement(strictStmt, trusted.privateKeyPem, trusted.publicKeyPem);
+    const strictRes = verifyDeployment(
+      { artifactBytes: ARTIFACT, envelope: strictEnv, sbom },
+      { ...policy, maxFutureSkewMs: 0 },
+    );
+    assert.equal(strictRes.allowed, false);
+    assert.match(strictRes.reasons.join("; "), /future-dated attestation/i);
+
+    assert.throws(
+      () => verifyDeployment({ artifactBytes: ARTIFACT, envelope: withinSkewEnv, sbom }, { ...policy, maxFutureSkewMs: -1 }),
+      /Invalid policy maxFutureSkewMs/i,
+    );
+  });
+
   it("canonical JSON is invariant to object key order and yields identical signatures", () => {
     const key = generateSigningKeyPair();
     const a = { z: 1, a: { d: true, b: [2, { y: "y", x: "x" }] }, skip: undefined };

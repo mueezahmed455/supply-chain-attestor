@@ -7,6 +7,7 @@ export interface DeploymentPolicy {
   allowedBuilders: string[];
   deniedLicenses: string[];
   maxAgeMs: number;
+  maxFutureSkewMs?: number;
   now?: number;
 }
 
@@ -41,6 +42,10 @@ export function verifyDeployment(
   if (!Number.isFinite(policy.maxAgeMs) || policy.maxAgeMs <= 0) {
     throw new Error(`Invalid policy maxAgeMs: ${policy.maxAgeMs}`);
   }
+  const maxFutureSkewMs = policy.maxFutureSkewMs ?? 5 * 60_000;
+  if (!Number.isFinite(maxFutureSkewMs) || maxFutureSkewMs < 0) {
+    throw new Error(`Invalid policy maxFutureSkewMs: ${maxFutureSkewMs}`);
+  }
 
   const now = policy.now ?? Date.now();
   const digest = sha256Hex(input.artifactBytes);
@@ -74,6 +79,10 @@ export function verifyDeployment(
     const finishedAt = typeof finishedOn === "string" ? Date.parse(finishedOn) : NaN;
     if (!Number.isFinite(finishedAt)) {
       reasons.push(`invalid attestation finishedOn timestamp: ${String(finishedOn)}`);
+    } else if (finishedAt > now + maxFutureSkewMs) {
+      reasons.push(
+        `future-dated attestation (finishedOn=${finishedOn}, maxFutureSkewMs=${maxFutureSkewMs})`,
+      );
     } else if (now - finishedAt > policy.maxAgeMs) {
       reasons.push(`stale attestation (finishedOn=${finishedOn}, maxAgeMs=${policy.maxAgeMs})`);
     }
